@@ -1,0 +1,33 @@
+# 白名单策略：只保留运行所需的核心文件
+/*
+
+# 主程序
+!/radar.py
+!/radar.bat
+!/radar_noelevate.bat
+!/radar_preview.bat
+!/radar.spec
+
+# 文档
+!/README.md
+!/README_雷达交接.md
+!/.gitignore
+!/LICENSE
+
+# 图标
+!/app.png
+!/app.ico
+
+# 数据文件
+!/rarities.json
+!/id2cn.json
+!/id2area.json
+!/user_rarity.json
+!/codex.json
+
+# 图鉴图标目录
+!/icons/
+!/icons/**
+
+# 排除 icons 里的临时文件
+icons/*.tmp
