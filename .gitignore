@@ -7,6 +7,7 @@
 !/radar_noelevate.bat
 !/radar_preview.bat
 !/radar.spec
+!/hub_reader.py
 
 # 文档
 !/README.md
@@ -19,10 +20,8 @@
 !/app.ico
 
 # 数据文件
-!/rarities.json
 !/id2cn.json
 !/id2area.json
-!/user_rarity.json
 !/codex.json
 
 # 图鉴图标目录

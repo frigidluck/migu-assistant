@@ -1,18 +1,16 @@
-﻿# -*- mode: python ; coding: utf-8 -*-
+# -*- mode: python ; coding: utf-8 -*-
 a = Analysis(
     ['radar.py'],
     pathex=[],
     binaries=[],
     datas=[
-        ('rarities.json', '.'),
         ('id2cn.json', '.'),
         ('id2area.json', '.'),
-        ('user_rarity.json', '.'),
         ('codex.json', '.'),
         ('icons', 'icons'),
         ('app.png', '.'),
     ],
-    hiddenimports=['PIL.ImageTk', 'pystray._win32'],
+    hiddenimports=['PIL.ImageTk', 'pystray._win32', 'hub_reader'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

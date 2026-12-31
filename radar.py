@@ -8,8 +8,12 @@
 """
 import ctypes, ctypes.wintypes as wt, struct, sys, time, collections, re, json, os
 import threading
+import math
 
-import numpy as np
+try:
+    import hub_reader as hubr
+except Exception:
+    hubr = None
 
 _log = None
 
@@ -83,43 +87,6 @@ CN = {
     'feicuibanmayu': '翡翠斑马鱼', 'lantangwangyu': '蓝唐王鱼', 'landaihebaoyu': '蓝带荷包鱼',
     'qingzhuyu': '青竹鱼',
 }
-
-# ---------- 稀有度：客户端无数据表，按官方 5 档人工分级 ----------
-# 官方档位：White 白 / Green 绿 / Purple 紫 / Gold 金 / Prismatic 炫彩
-# 可编辑同目录 rarities.json 覆盖：{"mifeng": "白", "yueliangyu": "金"}
-RARITY = {}
-for k in ['smallshadow', 'mediumshadow', 'mifeng', 'hudie', 'qingting', 'huangchong',
-          'woniu', 'beilei', 'luo', 'xia']:
-    RARITY[k] = '白'
-for k in ['bigshadow', 'pangxie', 'jijuxie', 'haixing', 'pipixia', 'shufu', 'bihu',
-          'xiaohudie', 'xiaofeie', 'feixingjiachong', 'bufeijiachong']:
-    RARITY[k] = '绿'
-for k in ['jinqiangyu', 'cebianxing', 'fangchuixing', 'changshexing', 'tanglang',
-          'dahudie', 'haidan', 'dafeie', 'longxia']:
-    RARITY[k] = '紫'
-for k in ['hugeshadow', 'yueliangyu', 'longyuxing', 'xiangqiuxing', 'aolongxia',
-          'zhengzhiaijiexie', 'jinxiulongxia', 'shenshuilujiaoshanhu']:
-    RARITY[k] = '金'
-for k in ['specialshadow', 'mediumshadowfin']:
-    RARITY[k] = '炫彩'
-
-# 外部覆盖（优先级：user_rarity.json > rarities.json > 内置）
-try:
-    p = data_path('rarities.json')
-    if os.path.exists(p):
-        RARITY.update({k: v for k, v in json.load(open(p, encoding='utf-8')).items()
-                       if not k.startswith('_')})
-except Exception:
-    pass
-USER_R = {}
-try:
-    p = data_path('user_rarity.json')
-    if os.path.exists(p):
-        USER_R = {k: v for k, v in json.load(open(p, encoding='utf-8')).items()
-                  if not k.startswith('_')}
-        RARITY.update(USER_R)
-except Exception:
-    USER_R = {}
 
 RCOLOR = {'白': '#f1f5f9', '绿': '#4ade80', '紫': '#c084fc', '金': '#fbbf24',
           '炫彩': '#f472b6', '?': '#4d5563'}
@@ -315,7 +282,42 @@ def batch_names(h, addrs):
     return out
 
 
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [('dwSize', wt.DWORD), ('cntUsage', wt.DWORD), ('th32ProcessID', wt.DWORD),
+                ('th32DefaultHeapID', ctypes.c_void_p), ('th32ModuleID', wt.DWORD),
+                ('cntThreads', wt.DWORD), ('th32ParentProcessID', wt.DWORD),
+                ('pcPriClassBase', ctypes.c_long), ('dwFlags', wt.DWORD),
+                ('szExeFile', wt.WCHAR * 260)]
+
+k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+k32.Process32FirstW.restype = wt.BOOL
+k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+k32.Process32NextW.restype = wt.BOOL
+k32.CloseHandle.argtypes = [wt.HANDLE]
+k32.CloseHandle.restype = wt.BOOL
+
+
 def find_pid(hint='PetitPlanet'):
+    # Toolhelp 快照枚举进程（毫秒级），避免每次启动 spawn tasklist
+    try:
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+        if snap and snap != ctypes.c_void_p(-1).value:
+            pe = PROCESSENTRY32W(); pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            found = None
+            while ok:
+                if pe.szExeFile.lower().startswith(hint.lower()):
+                    found = int(pe.th32ProcessID)
+                    break
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+            k32.CloseHandle(snap)
+            if found:
+                return found
+    except Exception:
+        pass
+    # 兜底：tasklist
     import subprocess
     out = subprocess.run(['tasklist', '/FO', 'CSV', '/NH'], capture_output=True,
                          text=True, encoding='gbk', errors='replace').stdout
@@ -341,6 +343,7 @@ def iter_regions(h):
 
 
 def build_vtable_set(h, up_base):
+    import numpy as np
     secs = pe_sections(h, up_base)
     text = next((s for s in secs if s[0] == '.text'), None)
     rdata = [s for s in secs if 'rdata' in s[0].lower()]
@@ -360,6 +363,7 @@ def build_vtable_set(h, up_base):
 
 
 def scan_objects(h, vt_set):
+    import numpy as np
     vt_sorted = np.sort(vt_set)
     lo, hi = int(vt_sorted[0]), int(vt_sorted[-1]) + 8
     found = collections.defaultdict(list)
@@ -441,6 +445,8 @@ try:
         CODEX = json.load(open(_p, encoding='utf-8'))
 except Exception:
     CODEX = []
+# 稀有度以游戏内图鉴（codex.json 的 稀有度 列）为准
+CODEX_RANK = {r.get('id'): r.get('rank') for r in CODEX if r.get('id') and r.get('rank')}
 
 ICON_DIR = os.path.join(HERE, 'icons')
 if not os.path.isdir(ICON_DIR):
@@ -504,42 +510,14 @@ CATEGORY_CN = {
 
 
 def rarity_of(key):
-    """精确 ID → 中文名 → 类别 → 单向包含 → 兜底"""
-    k2 = key.lower()
-    # 1) 完全相等（拼音 ID）
-    v = RARITY.get(k2)
+    """稀有度以游戏内图鉴数据（codex.json）为准"""
+    if not key:
+        return '?'
+    k = str(key).lower()
+    v = CODEX_RANK.get(k)
     if v:
         return v
-    # 2) 通过中文名查（支持 user_rarity.json 用中文名做 key）
-    cn = ID2CN.get(k2)
-    if cn:
-        v = RARITY.get(cn)
-        if v:
-            return v
-        for k, vv in RARITY.items():
-            if k == cn:
-                return vv
-    # 3) 已知类别（不走模糊，避免误伤）
-    if k2 in CATEGORY_IDS:
-        return CATEGORY_IDS[k2]
-    # 4) ID 里包含某个已知物种名（如 huangqijinqiangyu 含 jinqiangyu）
-    best = None
-    for k, vv in RARITY.items():
-        kk = k.lower()
-        if len(kk) >= 5 and kk in k2:
-            if best is None or len(kk) > len(best[0]):
-                best = (kk, vv)
-    if best:
-        return best[1]
-    # 5) 拼音关键词兜底
-    KW = [
-        (('jinxiu', 'aolong', 'changmao', 'bowenlong'), '金'),
-        (('hudie', 'feng', 'tiancan', 'qingting'), '紫'),
-    ]
-    for kws, rk in KW:
-        if any(x in k2 for x in kws):
-            return rk
-    return '白'
+    return '?'
 
 
 # ==================== 配置 ====================
@@ -547,10 +525,6 @@ CFG_FILE = os.path.join(HERE, 'config.json')
 DEFAULT_CFG = {
     'theme': 'dark',            # dark / light / clear
     'alpha': 0.96,
-    'show_id': False,
-    'only_clone': True,
-    'show_area': False,
-    'only_codex': True,      # 只显示图鉴收录的物种
     'hotkey_enabled': True,
     'hotkey': {'type': 'key', 'vk': 0x2D, 'mods': 0},   # 默认 Insert
     'region': '全部',
@@ -886,6 +860,9 @@ def ensure_admin():
 def main():
     preview = '--preview' in sys.argv
     selftest = '--selftest' in sys.argv
+    state = {'known': None, 'events': [], 'go_vt': None, 'last': 0, 'after': None,
+             'scroll_live': 0, 'scroll_hist': 0, 'codex_scroll': 0,
+             'meta': (0, 0, 0), 'prev_render': None}
 
     # 管理员自提升（默认开启）
     if CFG.get('admin', True) and not preview and not selftest:
@@ -910,10 +887,35 @@ def main():
         if not h:
             print("    [!] 需要管理员")
             return 2
-        mods = enum_modules(h)
-        up = next(((b, s) for n, b, s in mods if n.lower() == 'unityplayer.dll'), None)
-        print("[2] 建立 vtable 表 …")
-        vt = build_vtable_set(h, up[0])
+        # vtable 只在 Hub 读取失败时兜底用，延迟到需要时再建
+
+    # Hub 数据后台预加载：与 Tk 界面构建并行，窗口出现时数据基本就绪
+    if not preview and hubr is not None:
+        state['hub_loading'] = True
+        _ht0 = time.time()
+
+        def _hub_preload():
+            try:
+                g = hubr.Game(pid)
+                state['hub'] = g
+                state['gcodex'] = g.codex
+                state['hub_err'] = None
+                try:
+                    print('[hub] loaded in %.2fs' % (time.time() - _ht0), flush=True)
+                except Exception:
+                    pass
+                state['codex_refresh_pending'] = True
+            except Exception as e:
+                state['hub_err'] = repr(e)
+                state['hub_dead'] = True
+                try:
+                    print('[hub] failed: %r' % (e,), flush=True)
+                except Exception:
+                    pass
+            finally:
+                state['hub_loading'] = False
+
+        threading.Thread(target=_hub_preload, daemon=True).start()
 
     import tkinter as tk
     from tkinter import ttk
@@ -952,9 +954,9 @@ def main():
             except Exception:
                 pass
 
-    print(f"[3] 稀有度 {len(RARITY)} 条 / 中文名 {len(ID2CN)} 条 / 地区 {len(ID2AREA)} 条")
-    if not RARITY:
-        print("    [!] rarities.json 未加载或为空")
+    print(f"[3] 稀有度 {len(CODEX_RANK)} 条 / 中文名 {len(ID2CN)} 条 / 地区 {len(ID2AREA)} 条")
+    if not CODEX_RANK:
+        print("    [!] codex.json 未加载或为空")
 
     HIST = History()
 
@@ -1074,8 +1076,21 @@ def main():
         state['after'] = root.after(700, tick)
 
     # ---------- 页签切换 ----------
+    def _ensure_page(name):
+        """按需构建页签内容（首次进入才建）"""
+        built = U.get('page_built')
+        if built is None or name in built:
+            return
+        fn = (U.get('page_builders') or {}).get(name)
+        page = (U.get('pages') or {}).get(name)
+        if fn is None or page is None:
+            return
+        built.add(name)
+        fn(page)
+
     def show_tab(name):
         U['tab'] = name
+        _ensure_page(name)
         for k, f in U['pages'].items():
             if k == name:
                 f.pack(fill='both', expand=True, padx=12, pady=(6, 2))
@@ -1233,7 +1248,7 @@ def main():
         tabbar = tk.Frame(root, bg=T['bg'])
         tabbar.pack(fill='x', padx=12, pady=(0, 2))
         U['tabbtns'] = {}
-        for key, label in (('live', '实时'), ('hist', '历史'), ('codex', '图鉴'), ('cfg', '设置')):
+        for key, label in (('live', '实时'), ('hist', '历史'), ('codex', '图鉴'), ('pos', '位置'), ('cfg', '设置')):
             b = tk.Label(tabbar, text=label, bg=T['bg'], fg=T['muted'],
                          font=('Microsoft YaHei', 9), padx=14, pady=4, cursor='hand2')
             b.pack(side='left', padx=(0, 4))
@@ -1245,13 +1260,12 @@ def main():
         U['pages'] = {}
         pages = tk.Frame(root, bg=T['bg'])
         pages.pack(fill='both', expand=True)
-        for key in ('live', 'hist', 'codex', 'cfg'):
+        for key in ('live', 'hist', 'codex', 'pos', 'cfg'):
             U['pages'][key] = tk.Frame(pages, bg=T['bg'])
 
-        build_live(U['pages']['live'])
-        build_hist(U['pages']['hist'])
-        build_codex(U['pages']['codex'])
-        build_cfg(U['pages']['cfg'])
+        U['page_built'] = set()
+        U['page_builders'] = {'live': build_live, 'hist': build_hist, 'codex': build_codex,
+                              'pos': build_pos, 'cfg': build_cfg}
 
         # 底部
         tk.Frame(root, bg=T['line'], height=1).pack(fill='x', padx=12)
@@ -1259,6 +1273,71 @@ def main():
                         font=('Microsoft YaHei', 7), anchor='w')
         stat.pack(fill='x', padx=14, pady=(4, 7))
         U['stat'] = stat
+
+        # ---------- 拖动边缘缩放 ----------
+        def _rs_press(e, mode):
+            try:
+                root._rs = (root.winfo_x(), root.winfo_y(), root.winfo_width(), root.winfo_height(),
+                            e.x_root, e.y_root, mode)
+            except Exception:
+                root._rs = None
+
+        def _rs_motion(e):
+            st = getattr(root, '_rs', None)
+            if not st:
+                return
+            x, y, w0, h0, mx, my, mode = st
+            dx = e.x_root - mx; dy = e.y_root - my
+            nw, nh, nx, ny = w0, h0, x, y
+            if 'e' in mode:
+                nw = min(1600, max(360, w0 + dx))
+            if 's' in mode:
+                nh = min(1400, max(400, h0 + dy))
+            if 'w' in mode:
+                nw = min(1600, max(360, w0 - dx)); nx = x + (w0 - nw)
+            if 'n' in mode:
+                nh = min(1400, max(400, h0 - dy)); ny = y + (h0 - nh)
+            try:
+                hwnd = get_hwnd(root)
+                ctypes.windll.user32.SetWindowPos(hwnd, 0, nx, ny, nw, nh, 0x0004 | 0x0010)
+            except Exception:
+                pass
+
+        def _rs_release(e):
+            if not getattr(root, '_rs', None):
+                return
+            root._rs = None
+            try:
+                nw = root.winfo_width(); nh = root.winfo_height()
+                CFG['size'] = [nw, nh]
+                CFG['pos'] = [root.winfo_x(), root.winfo_y()]
+                save_cfg()
+                apply_round()
+                if 'sz_w' in U: U['sz_w'].set(str(nw))
+                if 'sz_h' in U: U['sz_h'].set(str(nh))
+            except Exception:
+                pass
+
+        def _mk_edge(kw, mode, cursor):
+            try:
+                f = tk.Frame(root, bg=T['border'], cursor=cursor, bd=0, highlightthickness=0)
+            except Exception:
+                f = tk.Frame(root, bg=T['border'], bd=0, highlightthickness=0)
+            f.place(**kw)
+            f.lift()
+            f.bind('<ButtonPress-1>', lambda e: _rs_press(e, mode))
+            f.bind('<B1-Motion>', _rs_motion)
+            f.bind('<ButtonRelease-1>', _rs_release)
+            return f
+
+        _mk_edge(dict(relx=0.0, rely=0.5, anchor='w', width=4, relheight=1.0), 'w', 'size_we')
+        _mk_edge(dict(relx=1.0, rely=0.5, anchor='e', width=4, relheight=1.0), 'e', 'size_we')
+        _mk_edge(dict(relx=0.5, rely=0.0, anchor='n', relwidth=1.0, height=4), 'n', 'size_ns')
+        _mk_edge(dict(relx=0.5, rely=1.0, anchor='s', relwidth=1.0, height=4), 's', 'size_ns')
+        _mk_edge(dict(x=0, y=0, anchor='nw', width=10, height=10), 'nw', 'size_nw_se')
+        _mk_edge(dict(relx=1.0, y=0, anchor='ne', width=10, height=10), 'ne', 'size_ne_sw')
+        _mk_edge(dict(x=0, rely=1.0, anchor='sw', width=10, height=10), 'sw', 'size_ne_sw')
+        _mk_edge(dict(relx=1.0, rely=1.0, anchor='se', width=10, height=10), 'se', 'size_nw_se')
 
 
 
@@ -1356,7 +1435,7 @@ def main():
         body.pack(fill='both', expand=True, pady=(0, 2))
         U['live_body'] = body
         U['ROWS'] = []
-        for _ in range(22):
+        def _make_row():
             r = tk.Frame(body, bg=T['rowbg'], height=25)
             r.pack_propagate(False)
             bar = tk.Frame(r, bg=T['dim'], width=2)
@@ -1370,9 +1449,14 @@ def main():
             num = tk.Label(r, text='', bg=T['rowbg'], fg=T['dim'], font=('Consolas', 9))
             num.pack(side='right', padx=(0, 2))
             idx = len(U['ROWS'])
+            r.configure(cursor='hand2')
             for _w in (r, bar, rar, nm, num):
-                _w.bind('<Button-1>', lambda e, i=idx: show_detail(i))
+                _w.bind('<Button-1>', lambda e, i=idx: jump_to_pos(i))
+                _w.bind('<Button-3>', lambda e, i=idx: show_detail(i))
             U['ROWS'].append((r, bar, rar, nm, num))
+        U['make_row'] = _make_row
+        for _ in range(22):
+            _make_row()
 
     # ---------- 历史页 ----------
     def build_hist(p):
@@ -1441,6 +1525,43 @@ def main():
         except Exception:
             return None
 
+    _PLACE_CACHE = {}
+
+    def _placeholder_photo(ch, size=84):
+        """没有官方图标时，用名字首字生成占位图"""
+        tag = (ch, size)
+        if tag in _PLACE_CACHE:
+            return _PLACE_CACHE[tag]
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+            pad = max(2, size // 24)
+            im = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+            d = ImageDraw.Draw(im)
+            d.rounded_rectangle((pad, pad, size - pad, size - pad),
+                                radius=max(6, size // 8), outline=(96, 105, 122, 255),
+                                width=max(1, size // 42))
+            fs = int(size * 0.52)
+            font = None
+            for fp in (r'C:\Windows\Fonts\msyhbd.ttc', r'C:\Windows\Fonts\msyh.ttc',
+                       r'C:\Windows\Fonts\simhei.ttf'):
+                try:
+                    font = ImageFont.truetype(fp, fs)
+                    break
+                except Exception:
+                    continue
+            if font is None:
+                font = ImageFont.load_default()
+            bb = d.textbbox((0, 0), ch, font=font)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            d.text(((size - tw) / 2 - bb[0], (size - th) / 2 - bb[1]), ch,
+                   font=font, fill=(139, 147, 163, 255))
+            from PIL import ImageTk
+            ph = ImageTk.PhotoImage(im)
+            _PLACE_CACHE[tag] = ph
+            return ph
+        except Exception:
+            return None
+
     def build_codex(p):
         # ── 搜索栏 ──
         sbar = tk.Frame(p, bg=T['input'], height=32,
@@ -1457,20 +1578,16 @@ def main():
         ent.bind('<KeyRelease>', lambda e: refresh_codex())
         ent.bind('<Escape>', lambda e: (U['codex_search'].set(''), refresh_codex()))
 
-        # ── 分组 ──
+        # ── 解锁筛选 ──
         top = tk.Frame(p, bg=T['bg'])
         top.pack(fill='x', pady=(0, 4))
 
-        from collections import Counter as _C
-        _cnt = _C((r.get('group') or '未分组') for r in CODEX)
-        groups = ['全部'] + [g for g, _ in _cnt.most_common()]
-        U['codex_groups'] = groups
-
-        tk.Label(top, text='分组', bg=T['bg'], fg=T['dim'],
+        tk.Label(top, text='图鉴', bg=T['bg'], fg=T['dim'],
                  font=('Microsoft YaHei', 7)).pack(side='left', padx=(0, 5))
-        U['codex_group'] = tk.StringVar(value='全部')
-        cb = ttk.Combobox(top, textvariable=U['codex_group'], values=groups,
-                          width=20, state='readonly', font=('Microsoft YaHei', 8))
+        U['codex_unlock'] = tk.StringVar(value='全部')
+        cb = ttk.Combobox(top, textvariable=U['codex_unlock'],
+                          values=['全部', '已解锁', '未解锁'],
+                          width=8, state='readonly', font=('Microsoft YaHei', 8))
         cb.pack(side='left')
         cb.bind('<<ComboboxSelected>>', lambda e: refresh_codex())
         cb.bind('<MouseWheel>', lambda e: 'break')   # 防止滚轮误改选项
@@ -1533,42 +1650,48 @@ def main():
             return
         steps = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
         canv.yview_scroll(steps, 'units')
+        try:
+            _codex_more()
+        except Exception:
+            pass
 
-    def refresh_codex():
+    CODEX_CHUNK = 72
+
+    def _codex_update_pos():
+        pos = U.get('codex_pos')
+        if pos is None:
+            return
+        items = state.get('codex_items') or []
+        total = len(items)
+        if not total:
+            pos.config(text='0 / 0')
+            return
+        gs = state.get('gcodex')
+        if gs:
+            seen = sum(1 for v in gs.values() if v.get('stars', 0) > 0)
+            tip = f'共 {total} 种 · 图鉴已解锁 {seen} / {len(gs)}'
+        else:
+            _names = set(ID2CN.values())
+            seen = len([n for n in HIST.stats if n in _names])
+            tip = f'共 {total} 种 · 已发现 {seen}（历史记录）'
+        rendered = min(state.get('codex_rendered', 0), total)
+        tip += f' · 已加载 {rendered}/{total}'
+        pos.config(text=tip)
+
+    def _codex_add(limit=None):
+        """往网格里追加下一批格子（滚动到底时懒加载）"""
         inner = U.get('codex_inner')
         if inner is None:
             return
-        for w in inner.winfo_children():
-            w.destroy()
-        state['codex_cell_of'] = {}
-
-        q = U['codex_search'].get().strip().lower()
-        gname = U['codex_group'].get()
-
-        items = list(CODEX)
-        if gname and gname != '全部':
-            items = [r for r in items if (r.get('group') or '未分组') == gname]
-        for key, var in (U.get('codex_filters') or {}).items():
-            val = var.get()
-            if val and val != '全部':
-                items = [r for r in items if val in (r.get(key) or '')]
-        if q:
-            items = [r for r in items
-                     if q in r['name'].lower() or q in (r.get('id') or '')
-                     or q in (r.get('group') or '').lower()
-                     or q in (r.get('region') or '').lower()]
-
-        state['codex_view'] = items
-        total = len(items)
-        # 一次最多渲染 72 个（24 行），避免 313 全建导致卡顿
-        LIMIT = 72
-        render_items = items[:LIMIT]
-        truncated = total > LIMIT
-
+        items = state.get('codex_items') or []
+        start = state.get('codex_rendered', 0)
+        end = len(items) if limit is None else min(len(items), start + limit)
+        if start >= end:
+            return
         for c in range(3):
             inner.grid_columnconfigure(c, weight=1, uniform='cell')
-
-        for i, r in enumerate(render_items):
+        for i in range(start, end):
+            r = items[i]
             row_i, col_i = divmod(i, 3)
             col = rcol(r['rank'], CFG.get('theme', 'dark'))
 
@@ -1586,12 +1709,27 @@ def main():
                 lb.pack(fill='both', expand=True)
                 U.setdefault('icon_refs', []).append(ph)
             else:
-                tk.Label(holder, text='?', bg=T['card'], fg=T['dim'],
-                         font=('Consolas', 18, 'bold')).pack(fill='both', expand=True)
+                _phch = _placeholder_photo((r.get('name') or '?')[0], 84)
+                if _phch is not None:
+                    tk.Label(holder, image=_phch, bg=T['card']).pack(fill='both', expand=True)
+                    U.setdefault('icon_refs', []).append(_phch)
+                else:
+                    tk.Label(holder, text='?', bg=T['card'], fg=T['dim'],
+                             font=('Consolas', 18, 'bold')).pack(fill='both', expand=True)
 
             tk.Label(cell, text=r['name'], bg=T['card'], fg=col,
                      font=('Microsoft YaHei', 10, 'bold'), wraplength=118,
-                     justify='center').pack(padx=2, pady=(0, 6))
+                     justify='center').pack(padx=2, pady=(0, 2))
+            gs = state.get('gcodex')
+            if gs is not None and hubr is not None:
+                gcfg = hubr.KEY2CFG.get(r.get('id'))
+                gi = gs.get(gcfg) if gcfg else None
+                gst = gi.get('stars', 0) if gi else 0
+                tk.Label(cell, text=(('★' * gst) if gst > 0 else '未解锁'), bg=T['card'],
+                         fg='#fbbf24' if gst > 0 else T['dim'],
+                         font=('Microsoft YaHei', 7)).pack(pady=(0, 3))
+            else:
+                tk.Label(cell, text='', bg=T['card'], font=('Microsoft YaHei', 7)).pack(pady=(0, 3))
 
             def _bind_rec(w, rr):
                 try:
@@ -1604,23 +1742,72 @@ def main():
                     _bind_rec(ch, rr)
             _bind_rec(cell, r)
 
-        if not total:
-            tk.Label(inner, text='没有匹配的物种', bg=T['bg'], fg=T['dim'],
-                     font=('Microsoft YaHei', 9)).grid(row=0, column=0, columnspan=3, pady=40)
-            U['codex_pos'].config(text='0 / 0')
-        else:
-            _names = set(ID2CN.values())
-            _seen = len([n for n in HIST.stats if n in _names])
-            _tip = f'共 {total} 种 · 已发现 {_seen}'
-            if truncated:
-                _tip += f' · 显示前 {LIMIT}，请用筛选缩小'
-            U['codex_pos'].config(text=_tip)
-
+        state['codex_rendered'] = end
         inner.update_idletasks()
         canv = U.get('codex_canvas')
         if canv:
-            h_req = inner.winfo_reqheight()
-            canv.configure(scrollregion=(0, 0, max(1, canv.winfo_width()), h_req))
+            canv.configure(scrollregion=(0, 0, max(1, canv.winfo_width()),
+                                         inner.winfo_reqheight()))
+        _codex_update_pos()
+
+    def _codex_more():
+        canv = U.get('codex_canvas')
+        items = state.get('codex_items') or []
+        if canv is None:
+            return
+        if state.get('codex_rendered', 0) >= len(items):
+            return
+        try:
+            y0, y1 = canv.yview()
+        except Exception:
+            return
+        if y1 >= 0.999:
+            _codex_add(CODEX_CHUNK)
+
+    def refresh_codex():
+        inner = U.get('codex_inner')
+        if inner is None:
+            return
+        for w in inner.winfo_children():
+            w.destroy()
+        state['codex_cell_of'] = {}
+
+        q = U['codex_search'].get().strip().lower()
+        uf = U['codex_unlock'].get() if 'codex_unlock' in U else '全部'
+
+        items = list(CODEX)
+        if uf != '全部':
+            gs_u = state.get('gcodex')
+            if gs_u and hubr is not None:
+                def _is_unc(r):
+                    c = hubr.KEY2CFG.get(r.get('id'))
+                    gi = gs_u.get(c) if c else None
+                    return bool(gi and gi.get('stars', 0) > 0)
+                want = (uf == '已解锁')
+                items = [r for r in items if _is_unc(r) == want]
+        for key, var in (U.get('codex_filters') or {}).items():
+            val = var.get()
+            if val and val != '全部':
+                items = [r for r in items if val in (r.get(key) or '')]
+        if q:
+            items = [r for r in items
+                     if q in r['name'].lower() or q in (r.get('id') or '')
+                     or q in (r.get('group') or '').lower()
+                     or q in (r.get('region') or '').lower()]
+
+        state['codex_view'] = items
+        state['codex_items'] = items
+        state['codex_rendered'] = 0
+
+        if not items:
+            tk.Label(inner, text='没有匹配的物种', bg=T['bg'], fg=T['dim'],
+                     font=('Microsoft YaHei', 9)).grid(row=0, column=0, columnspan=3, pady=40)
+            _codex_update_pos()
+            return
+
+        _codex_add(CODEX_CHUNK)
+        canv = U.get('codex_canvas')
+        if canv:
             canv.yview_moveto(0)
 
     def show_codex_detail(r):
@@ -1660,8 +1847,13 @@ def main():
             lb.pack(fill='both', expand=True)
             U.setdefault('icon_refs', []).append(ph)
         else:
-            tk.Label(left, text='?', bg=T['input'], fg=T['dim'],
-                     font=('Consolas', 24, 'bold')).pack(fill='both', expand=True)
+            _phd = _placeholder_photo((r.get('name') or '?')[0], 128)
+            if _phd is not None:
+                tk.Label(left, image=_phd, bg=T['input']).pack(fill='both', expand=True)
+                U.setdefault('icon_refs', []).append(_phd)
+            else:
+                tk.Label(left, text='?', bg=T['input'], fg=T['dim'],
+                         font=('Consolas', 24, 'bold')).pack(fill='both', expand=True)
 
         # 右：信息
         right = tk.Frame(body, bg=T['card'])
@@ -1694,6 +1886,18 @@ def main():
             tk.Label(rr, text=vl, bg=T['card'], fg=T['text'],
                      font=('Microsoft YaHei', 9), anchor='w').pack(side='left')
 
+        try:
+            gs = state.get('gcodex') or {}
+            gcfg = hubr.KEY2CFG.get(r.get('id')) if hubr else None
+            gi = gs.get(gcfg) if gcfg else None
+            if gi:
+                extra = ('图鉴星级 ' + ('★' * gi.get('stars', 0) if gi.get('stars', 0) > 0 else '未解锁'))
+                if gi.get('variant'): extra += ' · 炫彩'
+                if gi.get('maxsize'): extra += ' · 最大体型'
+                tk.Label(right, text=extra, bg=T['card'], fg='#fbbf24',
+                         font=('Microsoft YaHei', 8), anchor='w').pack(fill='x', pady=(4, 0))
+        except Exception:
+            pass
         sub = f"{r.get('kind','')}类 · {r.get('group','')} · 编号 {r.get('no','')}"
         tk.Label(right, text=sub, bg=T['card'], fg=T['dim'],
                  font=('Microsoft YaHei', 8), anchor='w').pack(fill='x', pady=(8, 0))
@@ -1760,6 +1964,359 @@ def main():
             pass
         w.after(20000, close)
 
+
+    # ---------- 位置页（Hub 合并） ----------
+    def build_pos(p):
+        U['pos_info'] = tk.Label(p, text='地图：等待读取…', bg=T['bg'], fg=T['muted'],
+                                 font=('Microsoft YaHei', 9), anchor='w')
+        U['pos_info'].pack(fill='x', pady=(2, 2))
+        row = tk.Frame(p, bg=T['bg'])
+        row.pack(fill='x', pady=(0, 4))
+        U['pos_fish'] = tk.BooleanVar(value=True)
+        tk.Checkbutton(row, text='显示鱼类', variable=U['pos_fish'], bg=T['bg'], fg=T['muted'],
+                       selectcolor=T['card'], activebackground=T['bg'], activeforeground=T['text'],
+                       font=('Microsoft YaHei', 8), highlightthickness=0, bd=0,
+                       command=lambda: update_pos()).pack(side='left')
+        btn = tk.Label(row, text='刷新图鉴/鱼类', bg=T['card'], fg=T['muted'], font=('Microsoft YaHei', 8),
+                       padx=8, pady=2, cursor='hand2', highlightbackground=T['border'], highlightthickness=1)
+        btn.pack(side='left', padx=(8, 0))
+        btn.bind('<Button-1>', lambda e: pos_rescan())
+        back = tk.Label(row, text='回到玩家', bg=T['card'], fg=T['muted'], font=('Microsoft YaHei', 8),
+                        padx=8, pady=2, cursor='hand2', highlightbackground=T['border'], highlightthickness=1)
+        back.pack(side='left', padx=(8, 0))
+        back.bind('<Button-1>', lambda e: pos_reset())
+        U['pos_rot'] = tk.BooleanVar(value=bool(CFG.get('pos_rotate', True)))
+
+        def _toggle_rot():
+            CFG['pos_rotate'] = bool(U['pos_rot'].get())
+            save_cfg()
+            try:
+                update_pos()
+            except Exception:
+                pass
+
+        tk.Checkbutton(row, text='随视角旋转', variable=U['pos_rot'], bg=T['bg'], fg=T['muted'],
+                       selectcolor=T['card'], activebackground=T['bg'], activeforeground=T['text'],
+                       font=('Microsoft YaHei', 8), highlightthickness=0, bd=0,
+                       command=_toggle_rot).pack(side='left', padx=(8, 0))
+        U['pos_mode_lbl'] = tk.Label(row, text='', bg=T['bg'], fg=T['dim'],
+                                     font=('Microsoft YaHei', 7), anchor='e')
+        U['pos_mode_lbl'].pack(side='right')
+
+        cv = tk.Canvas(p, bg=T['card'], highlightthickness=0, height=300)
+        cv.pack(fill='both', expand=True, pady=(0, 4))
+        U['pos_canvas'] = cv
+
+        # ---- 拖动平移 / 双击回到玩家 ----
+        def _pos_center():
+            snap = state.get('snap') or {}
+            ppx = snap.get('px', 0.0); ppz = snap.get('pz', 0.0)
+            mode = state.get('pos_mode', 'player')
+            if mode == 'free' and state.get('pos_view'):
+                return state['pos_view'][0], state['pos_view'][1]
+            if mode == 'focus' and state.get('pos_focus'):
+                f = state['pos_focus']
+                return f.get('x', ppx), f.get('z', ppz)
+            return ppx, ppz
+
+        def _pos_press(e):
+            cx0, cz0 = _pos_center()
+            cvw = max(200, cv.winfo_width()); cvh = max(200, cv.winfo_height())
+            ex, ez, ux, uz = pos_axes()
+            state['pos_drag'] = (e.x, e.y, cx0, cz0, min(cvw, cvh) / 2 / 48.0, ex, ez, ux, uz)
+
+        def _pos_move(e):
+            dg = state.get('pos_drag')
+            if not dg:
+                return
+            x0, y0, cx0, cz0, sc, ex, ez, ux, uz = dg
+            mx = (e.x - x0) / sc; my = (e.y - y0) / sc
+            state['pos_mode'] = 'free'
+            state['pos_view'] = [cx0 - (ex * mx + ux * my), cz0 - (ez * mx + uz * my)]
+            update_pos()
+
+        def _pos_release(e):
+            state['pos_drag'] = None
+
+        def _pos_dbl(e):
+            state['pos_drag'] = None
+            pos_reset()
+
+        cv.bind('<ButtonPress-1>', _pos_press)
+        cv.bind('<B1-Motion>', _pos_move)
+        cv.bind('<ButtonRelease-1>', _pos_release)
+        cv.bind('<Double-Button-1>', _pos_dbl)
+
+    def ensure_hub():
+        if hubr is None or preview:
+            return
+        if state.get('hub') is not None or state.get('hub_loading') or state.get('hub_dead'):
+            return
+        state['hub_loading'] = True
+        _ht0 = time.time()
+        def _load():
+            try:
+                g = hubr.Game(pid)
+                state['hub'] = g
+                state['gcodex'] = g.codex
+                state['hub_err'] = None
+                try:
+                    print('[hub] loaded in %.2fs' % (time.time() - _ht0), flush=True)
+                except Exception:
+                    pass
+                state['codex_refresh_pending'] = True
+            except Exception as e:
+                state['hub_err'] = repr(e)
+                state['hub_dead'] = True
+            state['hub_loading'] = False
+        threading.Thread(target=_load, daemon=True).start()
+
+    def pos_rescan():
+        g = state.get('hub')
+        if g is None:
+            ensure_hub(); return
+        def _work():
+            try:
+                g.scan_codex()
+                g.scan_specials()
+                state['gcodex'] = g.codex
+            except Exception as e:
+                state['hub_err'] = repr(e)
+        threading.Thread(target=_work, daemon=True).start()
+
+    def pos_reset():
+        state['pos_drag'] = None
+        state['pos_mode'] = 'player'
+        state['pos_view'] = None
+        state['pos_focus'] = None
+        try:
+            update_pos()
+        except Exception:
+            pass
+
+    def collect_hub(g):
+        try:
+            active, tm, rm = g.read_frame()
+        except Exception:
+            return None
+        ppx = py = ppz = 0.0
+        tp = tm.get(g.player_guid)
+        if tp:
+            b = g.rd(tp + 0xE0, 12)
+            if b: ppx, py, ppz = struct.unpack('<3f', b)
+        creatures = []
+        for guid, rptr in rm.items():
+            cur = g.ident.get(guid)
+            if not cur: continue
+            _, asset, cat, cfg = cur
+            if cat != 'creature' or 'shadow' in (asset or '').lower(): continue
+            tp2 = tm.get(guid)
+            if not tp2: continue
+            b = g.rd(tp2 + 0xE0, 12)
+            if not b: continue
+            x, y, z = struct.unpack('<3f', b)
+            nm = hubr.species_name(cfg) or ('未知(%d)' % cfg)
+            key = hubr.CFG2KEY.get(cfg, '') or nm
+            base_rank = hubr.species_rank(cfg)
+            rank = base_rank; col = hubr.RANK_COLOR.get(rank, '#f1f5f9')
+            star = 0
+            ed = g.edata.get(guid)
+            if ed:
+                star = ed.get('star', 0)
+                if ed.get('color', 0) > 0: rank, col = '炫彩', hubr.RANK_COLOR['炫彩']
+                elif ed.get('king'): rank, col = '金', hubr.RANK_COLOR['金']
+                elif ed.get('level', 0) >= 5: rank, col = '金', hubr.RANK_COLOR['金']
+                elif ed.get('level', 0) >= 4: rank, col = '紫', hubr.RANK_COLOR['紫']
+            creatures.append(dict(guid=guid, name=nm, key=key, x=x, y=y, z=z, rank=rank, color=col,
+                                  base_rank=base_rank,
+                                  dist=math.hypot(x - ppx, z - ppz), star=star, fish=False, cfg=cfg))
+        show_fish = U.get('pos_fish').get() if 'pos_fish' in U else True
+        if show_fish:
+            for f in g.fish:
+                pa = f.get('pos_addr')
+                if not pa: continue
+                b = g.rd(pa, 12)
+                if not b: continue
+                x, y, z = struct.unpack('<3f', b)
+                cfg = f['cfg']; nm = hubr.species_name(cfg) or ('鱼(%d)' % cfg)
+                key = hubr.CFG2KEY.get(cfg, '') or nm
+                base_rank = hubr.species_rank(cfg)
+                rank = base_rank; col = hubr.RANK_COLOR.get(rank, '#f1f5f9')
+                if f.get('color', 0) > 0: rank, col = '炫彩', hubr.RANK_COLOR['炫彩']
+                elif f.get('king'): rank, col = '金', hubr.RANK_COLOR['金']
+                creatures.append(dict(guid=f['fid'], name=nm, key=key, x=x, y=y, z=z, rank=rank, color=col,
+                                      base_rank=base_rank,
+                                      dist=math.hypot(x - ppx, z - ppz), star=f.get('star', 0), fish=True, cfg=cfg))
+        creatures.sort(key=lambda c: c['dist'])
+        return dict(px=ppx, pz=ppz, list=creatures)
+
+    def pos_axes():
+        """屏幕右/下方向对应的世界 (x,z) 单位向量；随视角旋转时镜头前向朝上"""
+        try:
+            if CFG.get('pos_rotate', True):
+                g = state.get('hub')
+                if g is not None:
+                    cs = g.cam_state()
+                    if cs:
+                        _, q = cs
+                        fx, fy, fz = hubr.qrot(q, (0.0, 0.0, 1.0))
+                        l = math.hypot(fx, fz)
+                        if l > 1e-6:
+                            fx /= l; fz /= l
+                            return fz, -fx, -fx, -fz
+        except Exception:
+            pass
+        return 1.0, 0.0, 0.0, 1.0
+
+    def update_pos():
+        info = U.get('pos_info'); canv = U.get('pos_canvas')
+        if info is None or canv is None: return
+        g = state.get('hub')
+        if g is None:
+            if preview:
+                info.config(text='预览模式：无位置数据')
+            elif state.get('hub_loading'):
+                info.config(text='正在读取游戏数据…')
+            elif state.get('hub_err'):
+                info.config(text='读取失败: %s' % state['hub_err'])
+            else:
+                info.config(text='等待读取…')
+            return
+        snap = state.get('snap')
+        if snap is None:
+            snap = collect_hub(g)
+        if snap is None:
+            info.config(text='读取失败'); return
+        creatures = snap['list']; ppx = snap['px']; ppz = snap['pz']
+        canv.delete('all')
+        cvw = max(200, canv.winfo_width()); cvh = max(200, canv.winfo_height())
+        cx, cy = cvw / 2, cvh / 2
+        scale = min(cvw, cvh) / 2 / 48.0
+
+        mode = state.get('pos_mode', 'player')
+        focus = state.get('pos_focus')
+        fcur = None; fgone = False
+        if focus:
+            fguid = focus.get('guid')
+            if fguid:
+                for c in creatures:
+                    if c.get('guid') == fguid:
+                        fcur = c
+                        break
+            if fcur is not None:
+                focus['x'] = fcur['x']; focus['z'] = fcur['z']
+                focus['color'] = fcur.get('color'); focus['name'] = fcur['name']
+                focus['rank'] = fcur.get('rank')
+            else:
+                fgone = True
+        if mode == 'focus' and focus:
+            vcx, vcz = focus.get('x', ppx), focus.get('z', ppz)
+        elif mode == 'free' and state.get('pos_view'):
+            vcx, vcz = state['pos_view'][0], state['pos_view'][1]
+        else:
+            vcx, vcz = ppx, ppz
+
+        ex, ez, ux, uz = pos_axes()
+
+        def W2S(x, z):
+            dxw = x - vcx; dzw = z - vcz
+            return cx + (dxw * ex + dzw * ez) * scale, cy + (dxw * ux + dzw * uz) * scale
+
+        psx, psy = W2S(ppx, ppz)
+        # 以玩家为圆心的距离环 + 环标
+        for rm in (16, 32):
+            rpx = rm * scale
+            canv.create_oval(psx - rpx, psy - rpx, psx + rpx, psy + rpx, outline=T['line'])
+            canv.create_text(psx + rpx - 12, psy - 8, text=str(rm), fill=T['dim'],
+                             font=('Consolas', 7), anchor='w')
+        # 准星穿过玩家
+        canv.create_line(psx, 0, psx, cvh, fill=T['line'], dash=(2, 4))
+        canv.create_line(0, psy, cvw, psy, fill=T['line'], dash=(2, 4))
+
+        # 生物点
+        for c in creatures:
+            if c is fcur:
+                continue
+            sx, sy = W2S(c['x'], c['z'])
+            if not (0 <= sx <= cvw and 0 <= sy <= cvh): continue
+            canv.create_oval(sx - 5, sy - 5, sx + 5, sy + 5, fill=c['color'], outline='')
+            canv.create_text(sx + 7, sy, text=c['name'], fill=c['color'], anchor='w',
+                             font=('Microsoft YaHei', 10, 'bold'))
+
+        # 追踪目标高亮（白环 + 彩色光环）
+        if focus:
+            fx, fy = W2S(focus.get('x', ppx), focus.get('z', ppz))
+            if -20 <= fx <= cvw + 20 and -20 <= fy <= cvh + 20:
+                fcol = focus.get('color') or '#ffffff'
+                r = 12
+                canv.create_oval(fx - r - 4, fy - r - 4, fx + r + 4, fy + r + 4, outline=fcol, width=1)
+                canv.create_oval(fx - r, fy - r, fx + r, fy + r, outline='#ffffff', width=2)
+                canv.create_oval(fx - 5, fy - 5, fx + 5, fy + 5, fill=fcol, outline='')
+                lbl = focus.get('name', '') + ('（已离开）' if fgone else '')
+                canv.create_text(fx + 18, fy, text=lbl, fill='#ffffff', anchor='w',
+                                 font=('Microsoft YaHei', 10, 'bold'))
+
+        # 玩家朝向箭头（沿镜头前向）
+        try:
+            cs2 = g.cam_state()
+            if cs2:
+                _, q2 = cs2
+                ffx, ffy, ffz = hubr.qrot(q2, (0.0, 0.0, 1.0))
+                ll = math.hypot(ffx, ffz)
+                if ll > 1e-6:
+                    ffx /= ll; ffz /= ll
+                    sdx = ffx * ex + ffz * ez
+                    sdy = ffx * ux + ffz * uz
+                    canv.create_line(psx, psy, psx + sdx * 30, psy + sdy * 30,
+                                     fill=T['accent'], width=2, arrow='last',
+                                     arrowshape=(7, 9, 3))
+        except Exception:
+            pass
+
+        # 玩家标记：最后画，盖在所有生物之上
+        canv.create_oval(psx - 13, psy - 13, psx + 13, psy + 13, outline=T['accent'], width=1)
+        canv.create_oval(psx - 7, psy - 7, psx + 7, psy + 7, fill=T['accent'], outline='#ffffff', width=2)
+        canv.create_text(psx, psy - 19, text='你', fill=T['accent'], anchor='s',
+                         font=('Microsoft YaHei', 10, 'bold'))
+        # 玩家在画面外：在画布边缘指示方向与距离
+        if not (0 <= psx <= cvw and 0 <= psy <= cvh):
+            dx = psx - cx; dy = psy - cy
+            m = 34
+            tt = 1.0
+            if dx > 1e-9: tt = min(tt, (cvw - m - cx) / dx)
+            elif dx < -1e-9: tt = min(tt, (m - cx) / dx)
+            if dy > 1e-9: tt = min(tt, (cvh - m - cy) / dy)
+            elif dy < -1e-9: tt = min(tt, (m - cy) / dy)
+            ex = cx + dx * tt; ey = cy + dy * tt
+            dist = math.hypot(ppx - vcx, ppz - vcz)
+            canv.create_oval(ex - 8, ey - 8, ex + 8, ey + 8, fill=T['accent'], outline='#ffffff', width=2)
+            canv.create_text(ex, ey, text='你', fill=T['bg'], font=('Microsoft YaHei', 8, 'bold'))
+            canv.create_text(ex, ey + 16, text='%.0f' % dist, fill=T['accent'],
+                             font=('Consolas', 8, 'bold'))
+
+        # 视角状态提示
+        mlbl = U.get('pos_mode_lbl')
+        if mlbl is not None:
+            if mode == 'focus' and focus:
+                fd = math.hypot(focus.get('x', ppx) - ppx, focus.get('z', ppz) - ppz)
+                _t = '追踪 %s · 距离 %.0f' % (focus.get('name', ''), fd)
+                if fgone: _t = '追踪 %s（已离开）' % focus.get('name', '')
+            elif mode == 'free':
+                if focus:
+                    fd = math.hypot(focus.get('x', ppx) - ppx, focus.get('z', ppz) - ppz)
+                    _t = '自由视角 · 标记 %s %.0f' % (focus.get('name', ''), fd)
+                else:
+                    _t = '自由视角 · 双击复位'
+            else:
+                _t = '跟随玩家 · 拖动平移'
+            try:
+                mlbl.config(text=_t)
+            except Exception:
+                pass
+
+        unlocked = sum(1 for v in g.codex.values() if v.get('stars', 0) > 0)
+        info.config(text='玩家 (%.1f, %.1f) · 生物 %d（鱼 %d）· 图鉴 %d/%d' % (
+            ppx, ppz, len(creatures), sum(1 for c in creatures if c['fish']), unlocked, len(g.codex)))
 
     # ---------- 设置页 ----------
     def build_cfg(p):
@@ -1849,13 +2406,6 @@ def main():
                       sliderrelief='flat', activebackground=T['accent'])
         sl.set(int(CFG.get('alpha', .96) * 100))
         sl.pack(side='left', fill='x', expand=True, padx=6)
-
-        # 显示
-        section('显示')
-        chk('仅实例（只统计运行时对象，更准）', 'only_clone')
-        chk('显示 ID', 'show_id')
-        chk('显示地区', 'show_area')
-        chk('只显示图鉴收录的物种（过滤未知）', 'only_codex')
 
         # 热键
         section('全局热键')
@@ -1985,6 +2535,39 @@ def main():
             bb.bind('<Button-1>', lambda e, a=w0, b=h0: set_size(a, b))
             U['size_btns'].append((bb, (w0, h0)))
 
+        csz = tk.Frame(inner, bg=T['bg'])
+        csz.pack(fill='x', pady=(4, 2))
+        tk.Label(csz, text='自定义', bg=T['bg'], fg=T['muted'],
+                 font=('Microsoft YaHei', 8), width=8, anchor='w').pack(side='left')
+        U['sz_w'] = tk.StringVar(value=str(_cur_size[0]))
+        U['sz_h'] = tk.StringVar(value=str(_cur_size[1]))
+        e1 = tk.Entry(csz, textvariable=U['sz_w'], width=5, bg=T['input'], fg=T['text'],
+                      insertbackground=T['accent'], relief='flat', bd=0,
+                      font=('Consolas', 9), justify='center')
+        e1.pack(side='left', ipady=3)
+        tk.Label(csz, text=' × ', bg=T['bg'], fg=T['muted'],
+                 font=('Consolas', 9)).pack(side='left')
+        e2 = tk.Entry(csz, textvariable=U['sz_h'], width=5, bg=T['input'], fg=T['text'],
+                      insertbackground=T['accent'], relief='flat', bd=0,
+                      font=('Consolas', 9), justify='center')
+        e2.pack(side='left', ipady=3)
+        ab = tk.Label(csz, text='应用', bg=T['card'], fg=T['muted'],
+                      font=('Microsoft YaHei', 8), padx=8, pady=2, cursor='hand2',
+                      highlightbackground=T['border'], highlightthickness=1)
+        ab.pack(side='left', padx=(6, 0))
+
+        def apply_custom(e=None):
+            try:
+                w0 = int(U['sz_w'].get().strip())
+                h0 = int(U['sz_h'].get().strip())
+            except Exception:
+                return
+            w0 = max(360, min(1600, w0)); h0 = max(400, min(1400, h0))
+            U['sz_w'].set(str(w0)); U['sz_h'].set(str(h0))
+            set_size(w0, h0)
+        ab.bind('<Button-1>', apply_custom)
+        e2.bind('<Return>', apply_custom)
+
         chk('关闭时最小化到托盘', 'tray')
         chk('管理员权限启动', 'admin')
 
@@ -1999,8 +2582,6 @@ def main():
         rb.pack(anchor='w', pady=(8, 4))
         rb.bind('<Button-1>', lambda e: reset_pos())
 
-        tk.Label(inner, text=f'数据 稀有度{len(RARITY)} · 中文名{len(ID2CN)} · 地区{len(ID2AREA)}',
-                 bg=T['bg'], fg=T['dim'], font=('Microsoft YaHei', 7)).pack(anchor='w', pady=(10, 0))
 
     # ---------- 托盘 ----------
     TRAY = {'icon': None}
@@ -2077,18 +2658,19 @@ def main():
     T.update(theme())
     style_ttk(T)
     build_ui()
+    apply_alpha()
     apply_round()
-    if TRAY['icon'] is None and CFG.get('tray', True):
-        start_tray()
+
+    def _start_tray_later():
+        if TRAY['icon'] is None and CFG.get('tray', True):
+            start_tray()
+
+    root.after(150, _start_tray_later)
     _start_tab = 'live'
     for _a in sys.argv:
         if _a.startswith('--tab='):
             _start_tab = _a.split('=', 1)[1]
-    state = {'known': None, 'events': [], 'go_vt': None, 'last': 0, 'after': None,
-             'scroll_live': 0, 'scroll_hist': 0, 'codex_scroll': 0,
-             'meta': (0, 0, 0), 'prev_render': None}
-    state.update({'codex_scroll': 0, 'scroll_live': 0, 'scroll_hist': 0})
-    show_tab(_start_tab if _start_tab in ('live', 'hist', 'codex', 'cfg') else 'live')
+    show_tab(_start_tab if _start_tab in ('live', 'hist', 'codex', 'pos', 'cfg') else 'live')
 
     # ---------- 鼠标滚轮 ----------
     def _over(widget, xr, yr):
@@ -2148,7 +2730,7 @@ def main():
         _unregister_hotkey()
         return False
 
-    _apply_hotkey()
+    root.after(60, _apply_hotkey)
 
     PREVIEW = [
         ('Cre_4insect_muxingshufu(Clone)', 1),
@@ -2213,8 +2795,42 @@ def main():
                 total += 1
         return cur, total, clones, protos, parts
 
+    def jump_to_pos(idx):
+        """实时列表单击某一行 → 跳到位置页并锁定最近的同名同稀有度个体"""
+        shown = state.get('shown') or []
+        if idx >= len(shown):
+            return
+        nm, cnt, rar = shown[idx]
+        g = state.get('hub')
+        snap = state.get('snap')
+        if snap is None and g is not None and not preview:
+            try:
+                snap = collect_hub(g)
+                state['snap'] = snap
+            except Exception:
+                snap = None
+        target = None
+        if snap:
+            cands = [c for c in snap['list'] if c['name'] == nm and c.get('rank') == rar]
+            if not cands:
+                cands = [c for c in snap['list'] if c['name'] == nm]
+            if cands:
+                target = min(cands, key=lambda c: c.get('dist', 0))
+        if target is not None:
+            state['pos_mode'] = 'focus'
+            state['pos_focus'] = dict(guid=target.get('guid'), name=target['name'],
+                                      x=target['x'], z=target['z'], color=target.get('color'),
+                                      rank=target.get('rank'))
+            state['pos_view'] = None
+        show_tab('pos')
+        try:
+            root.update_idletasks()
+        except Exception:
+            pass
+        update_pos()
+
     def show_detail(idx):
-        """点击列表行 → 弹出该生物详情"""
+        """右键列表行 → 弹出该生物详情"""
         shown = state.get('shown') or []
         if idx >= len(shown):
             return
@@ -2307,13 +2923,18 @@ def main():
     def render_list(cur, total, clones, protos, parts, prev):
         if 'v_live' not in U:
             return
-        rank = {'金': 0, '紫': 1, '白': 2, '?': 3}
+        rank = {'金': 0, '炫彩': 1, '紫': 2, '白': 3, '?': 4}
         # 按中文名合并（不同物种同名时合并计数，取最高稀有度）
         merged = {}
         merged_key = {}
+        _lr = state.get('live_rank') or {}
+        _info = state.get('live_info') or {}
         for (g, k), cnt in cur.items():
-            nm = display_name(g, k, k)
-            rar = rarity_of(k)
+            if k in _info:
+                nm, rar = _info[k]
+            else:
+                nm = display_name(g, k, k)
+                rar = _lr.get(k) or rarity_of(k)
             if nm in merged:
                 merged[nm][0] += cnt
                 if rank.get(rar, 9) < rank.get(merged[nm][1], 9):
@@ -2336,8 +2957,6 @@ def main():
                 a = ID2AREA.get(merged_key.get(nm, ''), '')
                 if not (reg in a or '全地区' in a or not a):
                     continue
-            if CFG.get('only_codex') and merged_key.get(nm, '') not in ID2CN:
-                continue
             shown.append((nm, cnt, rar))
         _mode = state.get('sort_mode', 0)
         if _mode == 1:      # 数量
@@ -2354,14 +2973,18 @@ def main():
 
         # 滚动窗口
         # 按可视高度算每页行数
-        per = len(U['ROWS'])
         try:
             _bh = U['live_body'].winfo_height()
-            if _bh > 40:
-                per = max(6, _bh // 26)
-                per = min(per, len(U['ROWS']))
+            per = max(1, _bh // 25) if _bh > 25 else len(U['ROWS'])
         except Exception:
-            pass
+            per = len(U['ROWS'])
+        per = min(per, 80)
+        while len(U['ROWS']) < per and 'make_row' in U:
+            try:
+                U['make_row']()
+            except Exception:
+                break
+        per = min(per, len(U['ROWS']))
         state['live_per'] = per
         off = min(state.get('scroll_live', 0), max(0, len(shown) - per))
         state['scroll_live'] = max(0, off)
@@ -2378,8 +3001,10 @@ def main():
                 delta = ''
                 if prev is not None:
                     pv = 0
+                    _pinfo = state.get('live_info') or {}
                     for (g0, k0), c0 in prev.items():
-                        if display_name(g0, k0, k0) == nm:
+                        pn = _pinfo[k0][0] if k0 in _pinfo else display_name(g0, k0, k0)
+                        if pn == nm:
                             pv += c0
                     d = cnt - pv
                     if d > 0:
@@ -2389,15 +3014,7 @@ def main():
                 col = rcol(rar, CFG.get('theme', 'dark'))
                 bar.config(bg=col)
                 rar_l.config(text=rar, fg=col)
-                key = merged_key.get(nm, '')
-                extra = ''
-                if CFG.get('show_id'):
-                    extra += f'  [{key}]'
-                if CFG.get('show_area'):
-                    a = ID2AREA.get(key, '')
-                    if a:
-                        extra += f'  ·{a}'
-                nm_l.config(text=f'{nm}{extra}', fg=col)
+                nm_l.config(text=f'{nm}', fg=col)
                 num_l.config(
                     text=f'×{cnt}{delta}',
                     fg=T['ok'] if delta.startswith(' +') else
@@ -2407,6 +3024,17 @@ def main():
                 r.pack_forget()
 
     def full_scan():
+        nonlocal vt
+        if vt is None:
+            try:
+                mods = enum_modules(h)
+                up = next(((b, s) for n, b, s in mods if n.lower() == 'unityplayer.dll'), None)
+                if up:
+                    vt = build_vtable_set(h, up[0])
+            except Exception:
+                vt = None
+            if vt is None:
+                return []
         found = scan_objects(h, vt)
         gv = None
         for v, addrs in sorted(found.items(), key=lambda kv: -len(kv[1]))[:10]:
@@ -2420,12 +3048,52 @@ def main():
 
     def tick():
         try:
-            if not preview and state['go_vt'] is None:
+            if not preview:
+                ensure_hub()
+                if state.get('codex_refresh_pending') and state.get('hub') is not None:
+                    state['codex_refresh_pending'] = False
+                    if U.get('tab') == 'codex':
+                        try:
+                            refresh_codex()
+                        except Exception:
+                            pass
+                if state.get('hub') is None and not state.get('hub_dead'):
+                    try:
+                        U['stat'].config(text='正在读取游戏数据…')
+                    except Exception:
+                        pass
+                    state['after'] = root.after(500, tick)
+                    return
+            if not preview and state['go_vt'] is None and state.get('hub') is None:
                 full_scan()
                 root.after(3000, tick)
                 return
 
-            cur, total, clones, protos, parts = scan_current()
+            g_hub = state.get('hub')
+            snap = collect_hub(g_hub) if (g_hub is not None and not preview) else None
+            state['snap'] = snap
+            if snap is not None:
+                _cr = snap['list']
+                cur = collections.Counter()
+                _lr = {}; _info = {}
+                for _c in _cr:
+                    _rank = _c.get('rank') or '白'
+                    _kid = (_c['key'] or _c['name']) + '|' + _rank
+                    cur[(('fish' if _c['fish'] else 'cre'), _kid)] += 1
+                    _lr[_kid] = _rank
+                    _info[_kid] = (_c['name'], _rank)
+                state['live_rank'] = _lr
+                state['live_info'] = _info
+                total = len(_cr); clones = total; protos = 0; parts = 0
+            else:
+                cur, total, clones, protos, parts = scan_current()
+
+            _info_now = state.get('live_info') or {}
+            def _nm_rk(g, k):
+                inf = _info_now.get(k)
+                if inf:
+                    return inf
+                return display_name(g, k, k), rarity_of(k)
 
             prev = state['known']
             if prev is None:
@@ -2433,8 +3101,7 @@ def main():
                 now = time.strftime('%H:%M:%S')
                 for key, n in cur.items():
                     g, k = key
-                    nm = display_name(g, k, k)
-                    rk = rarity_of(k)
+                    nm, rk = _nm_rk(g, k)
                     state['events'].insert(0, (now, '＋', nm, rk, n))
                     if not preview:
                         HIST.push(nm, rk, '＋', n)
@@ -2443,16 +3110,14 @@ def main():
                 for key in cur:
                     if cur[key] > prev.get(key, 0):
                         g, k = key
-                        nm = display_name(g, k, k)
-                        rk = rarity_of(k)
+                        nm, rk = _nm_rk(g, k)
                         state['events'].insert(0, (now, '＋', nm, rk, cur[key]))
                         if not preview:
                             HIST.push(nm, rk, '＋', cur[key])
                 for key in prev:
                     if cur.get(key, 0) < prev[key]:
                         g, k = key
-                        nm = display_name(g, k, k)
-                        rk = rarity_of(k)
+                        nm, rk = _nm_rk(g, k)
                         state['events'].insert(0, (now, '－', nm, rk, cur.get(key, 0)))
                         if not preview:
                             HIST.push(nm, rk, '－', cur.get(key, 0))
@@ -2465,8 +3130,19 @@ def main():
             state['meta'] = (clones, protos, parts)
             state['prev_render'] = prev
             render_list(cur, total, clones, protos, parts, prev)
+            if 'v_live' not in U:
+                # 实时页尚未构建（停留在其他页签）时，状态栏也要正常刷新
+                try:
+                    U['stat'].config(text=f'实例 {clones}   预制体 {protos}   部件 {parts}'
+                                          f'   {time.strftime("%H:%M:%S")}')
+                except Exception:
+                    pass
+            if not preview:
+                ensure_hub()
+            if U.get('tab') == 'pos':
+                update_pos()
 
-            state['after'] = root.after(700, tick)
+            state['after'] = root.after(250 if U.get('tab') == 'pos' else 700, tick)
         except Exception as e:
             try:
                 U['stat'].config(text=f'错误: {e}')
@@ -2491,7 +3167,7 @@ def main():
             print('\n'.join(rows[:8]) if rows else '  (空)')
 
             # 页签
-            for tb in ('hist', 'codex', 'cfg', 'live'):
+            for tb in ('hist', 'codex', 'pos', 'cfg', 'live'):
                 show_tab(tb)
                 root.update()
             print('页签切换 OK')
@@ -2499,9 +3175,9 @@ def main():
             # 图鉴页检查
             show_tab('codex')
             root.update()
-            grp = U['codex_group'].get() if 'codex_group' in U else '?'
+            uf = U['codex_unlock'].get() if 'codex_unlock' in U else '?'
             n_cells = len(state.get('codex_view') or [])
-            print(f'图鉴页: 分组={grp}  条目={n_cells}  位置={U["codex_pos"].cget("text") if "codex_pos" in U else "-"}')
+            print(f'图鉴页: 解锁={uf}  条目={n_cells}  位置={U["codex_pos"].cget("text") if "codex_pos" in U else "-"}')
             _fl = U.get('codex_filters') or {}
             print(f'  筛选框: {list(_fl)}')
             for _k, _v in (('region', '禾夏'), ('season', '冬季'), ('time', '夜晚'), ('weather', '雨天')):
@@ -2510,9 +3186,9 @@ def main():
                     refresh_codex()
                     print(f'  {_k}={_v} -> {len(state.get("codex_view") or [])} 条')
                     _fl[_k].set('全部')
-            U['codex_group'].set('全部')
+            U['codex_unlock'].set('全部')
             refresh_codex()
-            print(f'  分组=全部 -> {len(state.get("codex_view") or [])} 条')
+            print(f'  解锁=全部 -> {len(state.get("codex_view") or [])} 条')
             _cv = U.get('codex_canvas')
             if _cv:
                 print(f'  全部时 scrollregion: {_cv.cget("scrollregion")}  可视高: {_cv.winfo_height()}')
@@ -2523,9 +3199,9 @@ def main():
             if _cv:
                 print(f'  少量时 scrollregion: {_cv.cget("scrollregion")}  可视高: {_cv.winfo_height()}')
             U['codex_search'].set('')
-            U['codex_group'].set(grp)
+            U['codex_unlock'].set(uf)
             refresh_codex()
-            _t = next((r for r in CODEX if (r.get('group') or '') == grp), None)
+            _t = CODEX[0] if CODEX else None
             if _t:
                 _ph84 = _icon_photo(_t.get('id', ''), 84)
                 _ph96 = _icon_photo(_t.get('id', ''), 96)

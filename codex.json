@@ -977,7 +977,7 @@
   "time": "夜晚",
   "weather": "任意天气",
   "group": "星屿之澹（禾夏）",
-  "id": ""
+  "id": "dongbaoyu"
  },
  {
   "name": "鳜鱼",
@@ -3035,7 +3035,7 @@
   "time": "白天",
   "weather": "任意天气",
   "group": "虫鸣春晓",
-  "id": ""
+  "id": "qianmajiadie"
  },
  {
   "name": "长尾大蚕蛾",
@@ -3385,7 +3385,7 @@
   "time": "全天",
   "weather": "任意天气",
   "group": "潮涌四季",
-  "id": ""
+  "id": "zhubei"
  },
  {
   "name": "海神后海螯虾",
@@ -4197,7 +4197,7 @@
   "time": "全天",
   "weather": "任意天气",
   "group": "浪潮涌岸·沐雪",
-  "id": "xingxinghaijuha"
+  "id": "xingxinghaijuge"
  },
  {
   "name": "豆形拳蟹",
